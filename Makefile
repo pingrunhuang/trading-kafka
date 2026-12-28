@@ -1,10 +1,13 @@
-.PHONY: proto up ui down logs ps producer consumer
+.PHONY: proto certs up ui down logs ps producer consumer
 
 # 用 grpcio-tools 自带的 protoc 编译，不需要系统安装 protoc
 proto:
 	mkdir -p src/trading_kafka/pb
 	uv run python -m grpc_tools.protoc -I proto --python_out=src/trading_kafka/pb --pyi_out=src/trading_kafka/pb proto/*.proto
 	touch src/trading_kafka/pb/__init__.py
+
+certs:
+	./scripts/gen_ssl.sh
 
 up:
 	docker compose up -d

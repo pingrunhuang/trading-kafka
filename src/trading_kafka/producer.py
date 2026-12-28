@@ -58,7 +58,11 @@ class TickProducer:
         )
         self._ctx = SerializationContext(self.topic, MessageField.VALUE)
 
-        conf = {"bootstrap.servers": self.settings.bootstrap_servers, **WAN_PRODUCER_DEFAULTS}
+        conf = {
+            "bootstrap.servers": self.settings.bootstrap_servers,
+            **WAN_PRODUCER_DEFAULTS,
+            **self.settings.kafka_security_config(),
+        }
         if overrides:
             conf.update(overrides)
         self._producer = Producer(conf)

@@ -8,39 +8,12 @@
 cp .env.example .env
 uv sync
 make proto
+./scripts/gen_ssl.sh          # 先生成 SASL_SSL 证书
 docker compose up -d          # 或 make up；带 UI：make ui
 make consumer                 # 另开一个终端
 make producer
 make down
 ```
-
-本机 `kafka-lab` 已经占用 `127.0.0.1:9092` 和 `8080`。要和它同时运行，在 `.env` 里改端口，例如：
-
-```
-KAFKA_PORT=49092
-KAFKA_UI_PORT=48080
-KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:49092
-```
-
-`KAFKA_PORT` 同时用于宿主机端口映射和 broker 对外广播的端口，客户端地址要和它一致。
-
-镜像：
-
-- `mirror.gcr.io/apache/kafka:3.9.1`
-- `mirror.gcr.io/confluentinc/cp-schema-registry:7.7.1`（本机可以解析到这个镜像；Schema Registry 把 schema 存在 Kafka 的 `_schemas` topic，单 broker 下已设 `SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR=1`）
-- `mirror.gcr.io/provectuslabs/kafka-ui:latest`（`profiles: ["ui"]`，默认 `docker compose up` 不会启动）
-
-## tick schema
-
-`proto/tick.proto` 是 `shenkong/ibkr-proxy/scripts/export_ticks_parquet.py` 和 `shenkong/ctp-proxy/scripts/export_ticks_parquet.py` 写出的 Parquet schema 的全集。字段名保持 Parquet 列名原样，包括 IB 的驼峰名 `bidSize`、`askSize`、`lastSize` 及 2–5 档。
-
-- 两边都有：`exchange`、`volume`、`date`。`volume` 在 CTP 是 int64、在 IB 是 double，proto 里用 `double`。
-- 仅 CTP：`gateway_name`、`symbol`、`trading_day`、`action_day`、`last_price`、`open_interest`、`upper_limit`、`lower_limit`、1–5 档 `bid_price_N` / `bid_volume_N` / `ask_price_N` / `ask_volume_N`、`update_time`、`update_millisec`、`int_time`、`local_time`。
-- 仅 IB：`multiplier`、`request_symbol`、1 档 `bid` / `bidSize` / `ask` / `askSize`、2–5 档 `bidN` / `bidSizeN` / `askN` / `askSizeN`、`last`、`lastSize`、`time`、`time_int`。
-
-所有字段都是 `optional`，因为一条 tick 只来自其中一个来源，而且 Parquet 列可以为 null。消费端用 `tick.HasField("last_price")` 判断字段是否存在。producer 的消息 key 默认用 `symbol`，没有 `symbol` 时用 `request_symbol`。
-
-修改 `.proto` 后重新执行 `make proto`。
 
 ## 以后新增 schema
 
@@ -146,6 +119,9 @@ Docker Compose 会自动读取仓库根目录的 `.env`。Python 客户端的 `c
 | `KAFKA_LOG_RETENTION_HOURS` | `168` | 数据保留时间（小时），默认 7 天。 |
 | `KAFKA_LOG_RETENTION_BYTES` | `-1` | 每个分区的保留大小上限（字节），`-1` 表示不按大小限制。 |
 | `KAFKA_LOG_SEGMENT_BYTES` | `1073741824` | 单个日志 segment 的大小（字节），默认 1 GiB。保留清理以 segment 为单位进行。 |
+| `KAFKA_SSL_KEYSTORE_PASSWORD` | 无默认值，必须设置 | broker keystore 密码，必须和 `scripts/gen_ssl.sh` 生成 keystore 时使用的密码一致。未设置时 `docker compose` 会报错。 |
+| `KAFKA_SASL_USERNAME` | 无默认值，必须设置 | SASL PLAIN 用户名。broker 和 Python 客户端使用同一个值。`.env.example` 里的占位值是 `tick_producer`。 |
+| `KAFKA_SASL_PASSWORD` | 无默认值，必须设置 | SASL PLAIN 密码。broker 和 Python 客户端使用同一个值。部署时换成强密码，不要包含双引号。 |
 
 ### Python 客户端（上海 proxy / 本地示例）
 
@@ -154,6 +130,68 @@ Docker Compose 会自动读取仓库根目录的 `.env`。Python 客户端的 `c
 | `KAFKA_BOOTSTRAP_SERVERS` | `127.0.0.1:9092` | 客户端连接的 Kafka 地址。本地如果改了 `KAFKA_PORT`，这里要改成相同端口；上海连接香港时填香港的地址和端口。 |
 | `SCHEMA_REGISTRY_URL` | `http://127.0.0.1:8081` | producer 注册 schema 用的 Schema Registry 地址。当前 consumer 不连接 Schema Registry。 |
 | `TICK_TOPIC` | `ticks` | tick 写入和读取的 topic。对应的 subject 是 `<TICK_TOPIC>-value`。 |
+| `KAFKA_SECURITY_PROTOCOL` | `PLAINTEXT` | 客户端安全协议。对外 listener 是 SASL_SSL，所以应设为 `SASL_SSL`。`.env.example` 已设为 `SASL_SSL`。代码默认值是 `PLAINTEXT`，只适用于 PLAINTEXT listener。 |
+| `KAFKA_SASL_MECHANISM` | `PLAIN` | SASL 机制。 |
+| `KAFKA_SASL_USERNAME` | 空 | SASL 用户名，与 broker 使用同一个值。SASL_SSL 时必填。 |
+| `KAFKA_SASL_PASSWORD` | 空 | SASL 密码，与 broker 使用同一个值。SASL_SSL 时必填。 |
+| `KAFKA_SSL_CA_LOCATION` | 空 | CA 证书路径，本地是 `secrets/ca.crt`。SASL_SSL 时必填。 |
+
+## SASL_SSL 配置
+
+对外的 9092 端口使用 **SASL_SSL**：TLS 加密连接，SASL PLAIN 用用户名和密码认证。docker 网络内部的 `INTERNAL`（29092，Schema Registry 和 kafka-ui 使用）和 `CONTROLLER`（9093）仍然是 PLAINTEXT。SASL_SSL 在 broker 上始终开启，不能通过环境变量关掉。
+
+### 生成证书
+
+顺序是：先生成证书，再启动。没有 `secrets/kafka.keystore.p12` 时 broker 无法启动 SASL_SSL listener。
+
+```bash
+cp .env.example .env
+# 编辑 .env，把 KAFKA_SSL_KEYSTORE_PASSWORD、KAFKA_SASL_USERNAME、KAFKA_SASL_PASSWORD 换成自己的值
+./scripts/gen_ssl.sh
+docker compose up -d
+```
+
+`scripts/gen_ssl.sh` 会生成：
+
+| 文件 | 用途 | 是否保密 |
+| --- | --- | --- |
+| `secrets/ca.crt` | CA 证书。客户端用它验证 broker | 否，需要复制到上海的客户端机器 |
+| `secrets/ca.key` | CA 私钥，用来签发 broker 证书 | 是，不要发给客户端，不要提交到 git |
+| `secrets/kafka.keystore.p12` | broker 的证书和私钥，挂载到容器内 `/etc/kafka/secrets/` | 是 |
+
+`secrets/` 已加入 `.gitignore`。keystore 权限是 644，broker 容器以 uid 1000 运行时可以读取。
+
+默认 SAN 包含 `localhost` 和 `127.0.0.1`。客户端会校验证书里的 SAN 是否等于它连接的地址，所以**香港部署时必须把香港的公网 IP 或域名加进 SAN 后重新生成**：
+
+```bash
+FORCE=1 ./scripts/gen_ssl.sh <香港公网IP或域名>
+```
+
+参数里是 IPv4 地址时写成 `IP:`，否则写成 `DNS:`。可以一次给多个。重新生成会创建新的 CA，客户端上的 `ca.crt` 也要一起更换。keystore 密码取 `KAFKA_SSL_KEYSTORE_PASSWORD`（环境变量或 `.env`）。
+
+已有的 `./data` 数据目录不受影响。如果之前用 PLAINTEXT 启动过，换成 SASL_SSL 不需要清空数据。
+
+### 客户端设置
+
+Python 客户端在 `KAFKA_SECURITY_PROTOCOL=SASL_SSL` 时启用 TLS 和 SASL。`.env.example` 已经这样设置。需要同时设置：
+
+```
+KAFKA_SECURITY_PROTOCOL=SASL_SSL
+KAFKA_SASL_MECHANISM=PLAIN
+KAFKA_SASL_USERNAME=tick_producer
+KAFKA_SASL_PASSWORD=<与 broker 相同的密码>
+KAFKA_SSL_CA_LOCATION=secrets/ca.crt
+```
+
+对应 confluent-kafka 的 `security.protocol`、`sasl.mechanisms`、`sasl.username`、`sasl.password`、`ssl.ca.location`。上海的 proxy 连接香港时，`KAFKA_SSL_CA_LOCATION` 指向复制过去的 `ca.crt`，`KAFKA_BOOTSTRAP_SERVERS` 里的主机名或 IP 必须出现在证书 SAN 中。
+
+SASL_SSL 缺少用户名、密码或 CA 文件时，producer 和 consumer 会直接报错，不会悄悄退回 PLAINTEXT。
+
+### 仍然是明文的部分
+
+- Schema Registry 的 8081 仍是 HTTP，没有 TLS 和认证。它和 broker 之间走 docker 网络内的 PLAINTEXT。
+- kafka-ui 仍是 HTTP。
+- 如果上海要访问 Schema Registry，请让 8081 只走 WireGuard/Tailscale，或在前面加 HTTPS 反向代理。
 
 ## 单机部署检查清单
 
@@ -161,5 +199,5 @@ Docker Compose 会自动读取仓库根目录的 `.env`。Python 客户端的 `c
 - 对外地址：`.env` 里把 `KAFKA_EXTERNAL_HOST` 设成上海 producer 实际连接的地址（WireGuard/Tailscale 内网 IP 或香港机器 IP）。填错时客户端能连上 bootstrap，但随后连 metadata 里广播的地址会失败。
 - 端口绑定：默认 `KAFKA_BIND_HOST=127.0.0.1`。需要上海访问时改成隧道网卡地址。
 - 保留策略：`KAFKA_LOG_RETENTION_HOURS`（默认 168 小时）和 `KAFKA_LOG_RETENTION_BYTES`（默认 -1 不限），按磁盘大小调整，让 Kafka 自动清理。
-- 安全：当前监听是 PLAINTEXT，没有认证。优先让 9092 和 8081 只走 WireGuard/Tailscale，并且安全组/防火墙只放行上海机器的 IP。若必须走公网，再给 Kafka 配 SASL_SSL，并在 Schema Registry 前加 HTTPS 反向代理（或给 8081 配 TLS + Basic Auth）。
+- 安全：对外 9092 已启用 SASL_SSL，见上文「SASL_SSL 配置」。香港部署要重新生成证书，把香港 IP 或域名加入 SAN。Schema Registry 的 8081 仍是 HTTP，优先只走 WireGuard/Tailscale，或在前面加 HTTPS 反向代理。
 - 单机就是单点：宿主机或磁盘故障会同时丢掉 broker。重要数据需要另外的备份或以后的多机集群。

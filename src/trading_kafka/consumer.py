@@ -36,6 +36,7 @@ def main() -> None:
             "group.id": args.group,
             "auto.offset.reset": "earliest" if args.from_beginning else "latest",
             "enable.auto.commit": True,
+            **settings.kafka_security_config(),
         }
     )
     consumer.subscribe([settings.tick_topic])
