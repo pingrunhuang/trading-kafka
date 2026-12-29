@@ -4,6 +4,8 @@ name: trading-kafka
 # 镜像走 mirror.gcr.io（本机连不上 Docker Hub，与 kafka-lab 一致）。
 # 对外 listener EXTERNAL(9092) 使用 SASL_SSL（TLS + SASL PLAIN 用户名密码）。
 # docker 网络内部的 INTERNAL(29092) 和 CONTROLLER(9093) 保持 PLAINTEXT。
+# 同一台宿主机上的进程（例如 uv run 的 ib-proxy）使用 HOST(29093)，PLAINTEXT，只绑定宿主机 127.0.0.1。
+# INTERNAL(29092) 只给 docker 网络内部使用，不映射到宿主机；HOST(29093) 才是映射给宿主机进程的端口。
 # 启动前先生成证书：./scripts/gen_ssl.sh
 
 services:
@@ -14,17 +16,22 @@ services:
     ports:
       # 默认只绑 127.0.0.1；香港机器上要让上海访问时，把 KAFKA_BIND_HOST 改成 WireGuard/Tailscale 网卡地址或 0.0.0.0
       - "${KAFKA_BIND_HOST:-127.0.0.1}:${KAFKA_PORT:-9092}:9092"
+      # HOST listener：给同一台宿主机上的进程使用。固定绑定 127.0.0.1，不跟随 KAFKA_BIND_HOST，
+      # 即使香港机器把 KAFKA_BIND_HOST 设成 0.0.0.0，这个无认证的明文端口也不会暴露到公网
+      - "127.0.0.1:${KAFKA_HOST_PORT:-29093}:29093"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
       # 固定 cluster id，重建容器后沿用同一个数据目录
       CLUSTER_ID: ${KAFKA_CLUSTER_ID:-4L6g3nShT-eMCtK--X86sw}
-      # 9092 对外（宿主机 / 上海 producer），29092 给同一 docker 网络里的 schema-registry 和 kafka-ui，9093 是 KRaft controller
-      KAFKA_LISTENERS: EXTERNAL://0.0.0.0:9092,INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093
+      # 9092 对外（上海 producer），29092 给同一 docker 网络里的 schema-registry 和 kafka-ui，
+      # 29093 给同一台宿主机上的进程（HOST），9093 是 KRaft controller
+      KAFKA_LISTENERS: EXTERNAL://0.0.0.0:9092,INTERNAL://0.0.0.0:29092,HOST://0.0.0.0:29093,CONTROLLER://0.0.0.0:9093
       # 对外广播的地址必须是客户端实际连接的地址和宿主机端口
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://${KAFKA_EXTERNAL_HOST:-127.0.0.1}:${KAFKA_PORT:-9092}
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: EXTERNAL:SASL_SSL,INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      # INTERNAL 广播 kafka:29092（只有 docker 网络内能解析）；HOST 广播 127.0.0.1:<KAFKA_HOST_PORT>（宿主机进程能直接连）
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,HOST://127.0.0.1:${KAFKA_HOST_PORT:-29093},EXTERNAL://${KAFKA_EXTERNAL_HOST:-127.0.0.1}:${KAFKA_PORT:-9092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: EXTERNAL:SASL_SSL,INTERNAL:PLAINTEXT,HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       # EXTERNAL listener 的 TLS keystore（由 scripts/gen_ssl.sh 生成）

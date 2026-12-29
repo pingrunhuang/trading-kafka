@@ -113,6 +113,7 @@ Docker Compose 会自动读取仓库根目录的 `.env`。Python 客户端的 `c
 | `KAFKA_EXTERNAL_HOST` | `127.0.0.1` | broker 广播给客户端的地址。本地用 `127.0.0.1`；香港部署填上海 producer 实际连接的 IP 或域名。填错时客户端能连上 bootstrap，但之后会连到错误的地址。 |
 | `KAFKA_PORT` | `9092` | 宿主机上的 Kafka 端口，同时也是广播给客户端的端口。本机 `kafka-lab` 已占用 `9092`，本地同时运行时可以改成 `49092`，并同步修改 `KAFKA_BOOTSTRAP_SERVERS`。 |
 | `SCHEMA_REGISTRY_PORT` | `8081` | 宿主机上的 Schema Registry 端口。 |
+| `KAFKA_HOST_PORT` | `29093` | 同一台宿主机上的进程（例如 `uv run src/main.py` 启动的 ib-proxy）连接 Kafka 用的端口，对应 `HOST` listener。固定绑定 `127.0.0.1`，不跟随 `KAFKA_BIND_HOST`。默认 `29093`，因为本机 `kafka-lab` 已占用 `29092`。 |
 | `KAFKA_UI_PORT` | `8080` | 宿主机上的 kafka-ui 端口（`make ui`）。本机 `kafka-lab` 已占用 `8080`，本地同时运行时可以改成 `48080`。 |
 | `KAFKA_CLUSTER_ID` | `4L6g3nShT-eMCtK--X86sw` | KRaft cluster id。只在 `docker-compose.yml` 里有默认值，`.env.example` 里没有列出。数据目录已经格式化后不要再改，否则 broker 会因为 cluster id 不一致而启动失败。 |
 | `KAFKA_DATA_DIR` | `./data/kafka` | 宿主机上保存 Kafka 数据的目录，挂载到容器内的 `/var/lib/kafka/data`。 |
@@ -191,7 +192,27 @@ SASL_SSL 缺少用户名、密码或 CA 文件时，producer 和 consumer 会直
 
 - Schema Registry 的 8081 仍是 HTTP，没有 TLS 和认证。它和 broker 之间走 docker 网络内的 PLAINTEXT。
 - kafka-ui 仍是 HTTP。
+- `HOST` listener（`127.0.0.1:<KAFKA_HOST_PORT>`，默认 `29093`）是 PLAINTEXT，没有 TLS 和认证，但只绑定宿主机的 `127.0.0.1`，只有同一台机器上的进程能连接。
 - 如果上海要访问 Schema Registry，请让 8081 只走 WireGuard/Tailscale，或在前面加 HTTPS 反向代理。
+
+### 同一台机器上的宿主机进程（例如 ib-proxy）
+
+ib-proxy 如果用 `uv run src/main.py` 直接在宿主机上启动，它不在 `trading-kafka` 的 docker 网络里，解析不了服务名 `kafka`。
+
+为什么不直接把 `INTERNAL`（29092）映射到宿主机：Kafka 客户端连接分两步。第一步连上 bootstrap 地址，第二步 broker 返回 metadata，里面是这个 listener 广播的地址，客户端随后改连广播的地址。`INTERNAL` 广播的是 `kafka:29092`，宿主机上的进程解析不了 `kafka`，所以即使把 29092 映射出来，第二步也会失败。如果把 `INTERNAL` 的广播地址改成 `127.0.0.1`，宿主机进程能连上，但 docker 网络里的 `schema-registry` 和 `kafka-ui` 会去连它们自己容器里的 `127.0.0.1`，从而连不上 broker。一个 listener 只能广播一个地址，所以另外加了一个 `HOST` listener（容器内 29093），专门广播 `127.0.0.1:<KAFKA_HOST_PORT>`。
+
+宿主机上的进程这样连接：
+
+```bash
+KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:29093
+SCHEMA_REGISTRY_URL=http://127.0.0.1:8081
+TICK_TOPIC=ticks
+KAFKA_SECURITY_PROTOCOL=PLAINTEXT
+```
+
+如果在 `.env` 里改了 `KAFKA_HOST_PORT` 或 `SCHEMA_REGISTRY_PORT`，上面的端口要跟着改。`HOST` 是 PLAINTEXT，不需要 SASL 用户名、密码和 CA 证书。
+
+`KAFKA_HOST_PORT` 始终只绑定 `127.0.0.1`，即使香港机器把 `KAFKA_BIND_HOST` 设成 `0.0.0.0` 也不会暴露到公网。上海的远程客户端仍然走 `EXTERNAL`（`9092`，SASL_SSL）。
 
 ## 单机部署检查清单
 
